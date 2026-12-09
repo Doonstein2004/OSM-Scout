@@ -175,25 +175,40 @@ export async function discoverCombosForPositions(
     return q.order('id', { ascending: true });
   };
 
-  let allPlayers: any[] = [];
   const chunk = 1000;
-  const PARALLEL_PAGES = 6;
-  let page = 0;
-  let done = false;
+  // Fetch page 0 alone first:
+  // 1) If the DB is cold, one query wakes it cleanly instead of flooding Postgres
+  //    with 6 simultaneous full-table scans.
+  // 2) Filtered searches (nationality, age, quality) almost always fit in <1000
+  //    rows, so we avoid firing 5 wasted empty-page scans.
+  const firstRes = await withDbRetry('smart.positions', (signal) =>
+    buildQuery().range(0, chunk - 1).abortSignal(signal),
+  );
+  if (firstRes.error) throw firstRes.error;
+  let allPlayers: any[] = firstRes.data || [];
 
-  while (!done) {
-    const batch = await Promise.all(
-      Array.from({ length: PARALLEL_PAGES }, (_, i) => {
-        const from = (page + i) * chunk;
-        return withDbRetry('smart.positions', () => buildQuery().range(from, from + chunk - 1));
-      }),
-    );
-    for (const { data, error } of batch) {
-      if (error || !data) { done = true; break; }
-      allPlayers = allPlayers.concat(data);
-      if (data.length < chunk) { done = true; break; }
+  if (allPlayers.length === chunk) {
+    const PARALLEL_PAGES = 4;
+    let page = 1;
+    let done = false;
+
+    while (!done) {
+      const batch = await Promise.all(
+        Array.from({ length: PARALLEL_PAGES }, (_, i) => {
+          const from = (page + i) * chunk;
+          return withDbRetry('smart.positions', (signal) =>
+            buildQuery().range(from, from + chunk - 1).abortSignal(signal),
+          );
+        }),
+      );
+      for (const { data, error } of batch) {
+        if (error) throw error;
+        if (!data) { done = true; break; }
+        allPlayers = allPlayers.concat(data);
+        if (data.length < chunk) { done = true; break; }
+      }
+      page += PARALLEL_PAGES;
     }
-    page += PARALLEL_PAGES;
   }
 
   if (allPlayers.length === 0) return [];
@@ -257,13 +272,14 @@ export async function discoverCombosForPositions(
     });
   }
 
+  const seenKeys = new Set<string>();
   return results
-    .filter((v, i, a) => a.findIndex(t => (
-        t.filters.league === v.filters.league && 
-        t.filters.nationality === v.filters.nationality && 
-        t.filters.ageRange === v.filters.ageRange &&
-        t.filters.qualityRange === v.filters.qualityRange
-    )) === i)
+    .filter(v => {
+      const k = `${v.filters.league}::${v.filters.nationality}::${v.filters.ageRange}::${v.filters.qualityRange}`;
+      if (seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    })
     .sort((a, b) => b.probability - a.probability || a.totalMatching - b.totalMatching);
 }
 
@@ -310,8 +326,8 @@ export async function findOptimalCombination(supabase: any, targetPlayers: any[]
   }
   if (commonLeague && commonLeague !== 'Cualquiera') query = query.filter('clubs.leagues.name', 'ilike', commonLeague);
 
-  const { data: pool, error } = await withDbRetry('smart.players', () => query.limit(500));
-  if (error) return null;
+  const { data: pool, error } = await withDbRetry('smart.players', (signal) => query.limit(500).abortSignal(signal));
+  if (error) throw error;
   
   const finalPool = pool || [];
   const targetIds = new Set(targetPlayers.map(t => t.id));

@@ -122,9 +122,22 @@ export default function SmartScreen() {
     const [combinationResult, setCombinationResult] = useState<any>(null);
     const [generatedTrips, setGeneratedTrips] = useState<any[]>([]);
     const [calculating, setCalculating] = useState(false);
+    const [loadingPhase, setLoadingPhase] = useState<0 | 1 | 2>(0);
+    const [fetchError, setFetchError] = useState(false);
     const dbWaking = useDbWaking();
     const [hasSearchedPositions, setHasSearchedPositions] = useState(false);
     const [visibleTripsCount, setVisibleTripsCount] = useState<number>(30);
+
+    React.useEffect(() => {
+        if (calculating) {
+            setLoadingPhase(0);
+            const t1 = setTimeout(() => setLoadingPhase(1), 4000);
+            const t2 = setTimeout(() => setLoadingPhase(2), 12000);
+            return () => { clearTimeout(t1); clearTimeout(t2); };
+        } else {
+            setLoadingPhase(0);
+        }
+    }, [calculating]);
 
     const cleanFilters = () => {
         setSmartNationality(null);
@@ -133,6 +146,7 @@ export default function SmartScreen() {
         setTargetPositions([]);
         setGeneratedTrips([]);
         setHasSearchedPositions(false);
+        setFetchError(false);
     };
 
     const saveSmartFilter = async (magicResult: any) => {
@@ -182,6 +196,7 @@ export default function SmartScreen() {
     const calculateCombination = async () => {
         if (targetPlayers.length === 0) return;
         setCombinationResult(null);
+        setFetchError(false);
         setCalculating(true);
         try {
             // Track each player in the target list for community trends
@@ -191,6 +206,7 @@ export default function SmartScreen() {
             setCombinationResult(res);
         } catch (e) {
             console.log(e);
+            setFetchError(true);
         } finally {
             setCalculating(false);
         }
@@ -200,6 +216,7 @@ export default function SmartScreen() {
         if (targetPositions.length === 0) return;
         setGeneratedTrips([]);
         setHasSearchedPositions(false);
+        setFetchError(false);
         setCalculating(true);
         try {
             const res = await discoverCombosForPositions(supabase, targetPositions, {
@@ -209,11 +226,12 @@ export default function SmartScreen() {
             });
             setGeneratedTrips(res);
             setVisibleTripsCount(30);
+            setHasSearchedPositions(true);
         } catch (e) {
             console.log("Combo Error:", e);
+            setFetchError(true);
         } finally {
             setCalculating(false);
-            setHasSearchedPositions(true);
         }
     };
 
@@ -383,7 +401,20 @@ export default function SmartScreen() {
                                 </View>
                             </View>
 
-                            {calculating && dbWaking && <DbWakingNotice />}
+                            {calculating && (loadingPhase > 0 || dbWaking) && (
+                                <DbWakingNotice phase={dbWaking || loadingPhase === 2 ? 2 : 1} />
+                            )}
+                            {fetchError && !calculating && (
+                                <View className="px-4 py-3 bg-rose-500/15 border border-rose-500/30 rounded-2xl flex-row items-center justify-between">
+                                    <View className="flex-1 mr-3">
+                                        <Text className="text-rose-400 font-black text-xs uppercase tracking-widest">{t('search_error_title', 'Error al buscar')}</Text>
+                                        <Text className="text-rose-300/70 text-[10px] font-medium mt-0.5">{t('search_error_desc', 'No se pudo completar la búsqueda. Intentá de nuevo.')}</Text>
+                                    </View>
+                                    <TouchableOpacity onPress={calculateCombination} className="bg-rose-500/20 border border-rose-500/40 px-3 py-1.5 rounded-xl">
+                                        <Text className="text-rose-300 font-black text-[10px] uppercase">{t('retry', 'Reintentar')}</Text>
+                                    </TouchableOpacity>
+                                </View>
+                            )}
                             <Button size="lg" className="bg-emerald-500 rounded-2xl h-14 shadow-xl shadow-emerald-500/20 w-full" onPress={calculateCombination} isDisabled={calculating}>
                                 {calculating ? (
                                     <Spinner size="md" className="text-black" />
@@ -567,7 +598,20 @@ export default function SmartScreen() {
                                     </TouchableOpacity>
                                 ))}
                             </View>
-                            {calculating && dbWaking && <DbWakingNotice />}
+                            {calculating && (loadingPhase > 0 || dbWaking) && (
+                                <DbWakingNotice phase={dbWaking || loadingPhase === 2 ? 2 : 1} />
+                            )}
+                            {fetchError && !calculating && (
+                                <View className="px-4 py-3 bg-rose-500/15 border border-rose-500/30 rounded-2xl flex-row items-center justify-between">
+                                    <View className="flex-1 mr-3">
+                                        <Text className="text-rose-400 font-black text-xs uppercase tracking-widest">{t('search_error_title', 'Error al buscar')}</Text>
+                                        <Text className="text-rose-300/70 text-[10px] font-medium mt-0.5">{t('search_error_desc', 'No se pudo completar la búsqueda. Intentá de nuevo.')}</Text>
+                                    </View>
+                                    <TouchableOpacity onPress={calculateSubPositions} className="bg-rose-500/20 border border-rose-500/40 px-3 py-1.5 rounded-xl">
+                                        <Text className="text-rose-300 font-black text-[10px] uppercase">{t('retry', 'Reintentar')}</Text>
+                                    </TouchableOpacity>
+                                </View>
+                            )}
                             <Button size="lg" className="bg-indigo-500 rounded-2xl h-14 shadow-xl shadow-indigo-500/20 w-full" onPress={calculateSubPositions} isDisabled={calculating}>
                                 {calculating ? (
                                     <Spinner size="md" className="text-white" />

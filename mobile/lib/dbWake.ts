@@ -59,7 +59,7 @@ function isRetryable(e: any): boolean {
  */
 export async function withDbRetry<T extends { data?: any; error?: any }>(
     _label: string,
-    run: () => PromiseLike<T>,
+    run: (signal: AbortSignal) => PromiseLike<T>,
 ): Promise<T> {
     let slowFlagged = false;
     let lastResult: T | undefined;
@@ -73,13 +73,19 @@ export async function withDbRetry<T extends { data?: any; error?: any }>(
 
     try {
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            const controller = new AbortController();
             let deadline: ReturnType<typeof setTimeout> | undefined;
             try {
                 const res = await Promise.race([
-                    Promise.resolve(run()),
+                    Promise.resolve(run(controller.signal)),
                     new Promise<never>((_, rej) => {
                         deadline = setTimeout(
-                            () => rej(Object.assign(new Error(`attempt exceeded ${ATTEMPT_TIMEOUT_MS}ms`), { name: 'AttemptTimeout' })),
+                            () => {
+                                // Cancel the underlying fetch so retries don't pile up
+                                // zombie queries on a cold DB or exhaust browser sockets.
+                                controller.abort();
+                                rej(Object.assign(new Error(`attempt exceeded ${ATTEMPT_TIMEOUT_MS}ms`), { name: 'AttemptTimeout' }));
+                            },
                             ATTEMPT_TIMEOUT_MS,
                         );
                     }),
@@ -118,7 +124,7 @@ let wakePromise: Promise<void> | null = null;
 /** Eager, retried ping. Memoised so repeated mounts do not stack pings. */
 export function wakeDatabase(supabase: any): Promise<void> {
     if (!wakePromise) {
-        wakePromise = withDbRetry('wake-ping', () => supabase.from('players').select('id').limit(1))
+        wakePromise = withDbRetry('wake-ping', (signal) => supabase.from('players').select('id').limit(1).abortSignal(signal))
             .then(() => undefined, () => undefined)
             .finally(() => { wakePromise = null; });
     }

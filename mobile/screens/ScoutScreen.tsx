@@ -254,7 +254,7 @@ export default function ScoutScreen() {
                 .order(sortBy, { ascending: sortAscending })
                 .range(from, to);
 
-            const { data, error } = await withDbRetry('scout.players', () => query);
+            const { data, error } = await withDbRetry('scout.players', (signal) => query.abortSignal(signal));
             if (error) throw error;
 
             if (data) {

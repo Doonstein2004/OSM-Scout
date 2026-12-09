@@ -27,16 +27,34 @@ export async function fetchWithTimeout(
     timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const callerSignal = init.signal;
+    let timedOut = false;
+
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+        if (callerSignal.aborted) {
+            controller.abort();
+        } else {
+            callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+    }
+
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutMs);
 
     try {
         return await fetch(input, { ...init, signal: controller.signal });
     } catch (e) {
-        // AbortError is what the controller raises; report it as a timeout so
-        // callers do not have to know how the deadline was enforced.
-        if ((e as Error)?.name === 'AbortError') throw new TimeoutError(timeoutMs);
+        // AbortError is what the controller raises; report it as a timeout only
+        // when our own timer fired, so caller-initiated aborts stay distinguishable.
+        if (timedOut && (e as Error)?.name === 'AbortError') throw new TimeoutError(timeoutMs);
         throw e;
     } finally {
         clearTimeout(timer);
+        if (callerSignal) {
+            callerSignal.removeEventListener('abort', onCallerAbort);
+        }
     }
 }

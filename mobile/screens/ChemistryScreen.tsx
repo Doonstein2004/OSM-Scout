@@ -8,6 +8,8 @@ import { useSubscription } from '../context/SubscriptionContext';
 import { getFlag, toNatStem } from '../lib/flags';
 import { getQualityBounds, getOSMAgeRange, getAgeBounds, pStrictSuccess } from '../lib/scouter';
 import { Analytics } from '../lib/analytics';
+import { withDbRetry, useDbWaking } from '../lib/dbWake';
+import { DbWakingNotice } from '../components/DbWakingNotice';
 
 const QUALITY_OPTIONS = ['+100', '85-99', '80-84', '75-79', '70-74', '60-69', '50-59'];
 
@@ -68,8 +70,21 @@ export default function ChemistryScreen() {
     const [quality, setQuality] = useState('60-69');
     const [selectedPositions, setSelectedPositions] = useState<string[]>(['Defender', 'Midfielder', 'Forward', 'Goalkeeper']);
     const [loading, setLoading] = useState(false);
+    const [loadingPhase, setLoadingPhase] = useState<0 | 1 | 2>(0);
+    const dbWaking = useDbWaking();
     const [rounds, setRounds] = useState<RoundResult[] | null>(null);
     const [error, setError] = useState(false);
+
+    useEffect(() => {
+        if (loading) {
+            setLoadingPhase(0);
+            const t1 = setTimeout(() => setLoadingPhase(1), 4000);
+            const t2 = setTimeout(() => setLoadingPhase(2), 12000);
+            return () => { clearTimeout(t1); clearTimeout(t2); };
+        } else {
+            setLoadingPhase(0);
+        }
+    }, [loading]);
 
     // __DEV__ only: lets you exercise the feature locally without faking a
     // purchase. Production/EAS builds have __DEV__ false, so the real
@@ -96,18 +111,23 @@ export default function ChemistryScreen() {
         let all: any[] = [];
         let from = 0;
         while (true) {
-            let query = supabase
-                .from('players')
-                .select('id, name, age, position, detailed_position, overall, value_amount, value_str, club:clubs!inner(name, is_world_cup, league_id, league:leagues(id, name))')
-                .eq('club.is_world_cup', false)
-                .ilike('position', `%${posKey}%`)
-                .order('overall', { ascending: false })
-                .range(from, from + CHUNK - 1);
-            query = applyQualityFilter(query, bracket);
+            const buildRoundQuery = () => {
+                let query = supabase
+                    .from('players')
+                    .select('id, name, age, position, detailed_position, overall, value_amount, value_str, club:clubs!inner(name, is_world_cup, league_id, league:leagues(id, name))')
+                    .eq('club.is_world_cup', false)
+                    .ilike('position', `%${posKey}%`)
+                    .order('overall', { ascending: false })
+                    .range(from, from + CHUNK - 1);
+                query = applyQualityFilter(query, bracket);
 
-            if (planNationality) query = query.ilike('nationality', `%${toNatStem(planNationality)}%`);
+                if (planNationality) query = query.ilike('nationality', `%${toNatStem(planNationality)}%`);
+                return query;
+            };
 
-            const { data, error: qError } = await query;
+            const { data, error: qError } = await withDbRetry('chemistry.round', (signal) =>
+                buildRoundQuery().abortSignal(signal),
+            );
             if (qError) throw qError;
             if (!data || data.length === 0) break;
             all = all.concat(data);
@@ -129,20 +149,25 @@ export default function ChemistryScreen() {
             // exact count matters here: it's what the odds are computed
             // from, and this query is scoped to one league so it's cheap —
             // nothing like the full-table count removed from Scout search.
-            let query = supabase
-                .from('players')
-                .select('id, name, position, detailed_position, overall, value_amount, value_str, club:clubs!inner(name, is_world_cup, league_id)', { count: 'exact' })
-                .eq('club.is_world_cup', false)
-                .eq('club.league_id', leagueId)
-                .order('overall', { ascending: false })
-                .limit(30);
-            query = applyQualityFilter(query, bracket);
-            if (ageBracket) {
-                const [minA, maxA] = getAgeBounds(ageBracket);
-                query = query.gte('age', minA).lte('age', maxA);
-            }
+            const buildPoolQuery = () => {
+                let query = supabase
+                    .from('players')
+                    .select('id, name, position, detailed_position, overall, value_amount, value_str, club:clubs!inner(name, is_world_cup, league_id)', { count: 'exact' })
+                    .eq('club.is_world_cup', false)
+                    .eq('club.league_id', leagueId)
+                    .order('overall', { ascending: false })
+                    .limit(30);
+                query = applyQualityFilter(query, bracket);
+                if (ageBracket) {
+                    const [minA, maxA] = getAgeBounds(ageBracket);
+                    query = query.gte('age', minA).lte('age', maxA);
+                }
+                return query;
+            };
 
-            const { data, count, error: qError } = await query;
+            const { data, count, error: qError } = await withDbRetry('chemistry.leaguePool', (signal) =>
+                buildPoolQuery().abortSignal(signal),
+            );
             if (qError) throw qError;
             if (data && data.length > 1) return { pool: data, poolSize: count ?? data.length, bracket };
         }
@@ -384,6 +409,9 @@ export default function ChemistryScreen() {
 
             {loading && (
                 <View className="py-10 items-center">
+                    {(loadingPhase > 0 || dbWaking) && (
+                        <DbWakingNotice phase={dbWaking || loadingPhase === 2 ? 2 : 1} />
+                    )}
                     <Spinner size="lg" className="text-emerald-500" />
                 </View>
             )}
