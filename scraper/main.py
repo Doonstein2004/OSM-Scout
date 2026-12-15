@@ -42,7 +42,8 @@ def is_special_league(league_name):
     special_keywords = [
         "history", "champions", "tournament", "battle", "royale",
         "fantasy", "cup", "team of the season", "quarter-finals",
-        "semi-finals", "final", "community", "stars", "boss", "winner"
+        "semi-finals", "final", "community", "stars", "boss", "winner",
+        "nation's finest"
     ]
     if any(keyword in name_lower for keyword in special_keywords):
         return True
