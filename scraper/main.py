@@ -1,13 +1,18 @@
-import os
+import argparse
 import json
-import re
-import time
 import logging
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from playwright.sync_api import sync_playwright, TimeoutError
-from utils import login_to_osm, handle_popups, safe_navigate, BrowserCrashError, is_browser_crash
-from supabase_sync import sync_to_supabase, cleanup_missing_clubs
+from typing import Any, Dict, List, Optional, Tuple
+
 import dotenv
+import httpx
+
+from supabase_sync import cleanup_missing_clubs, sync_to_supabase
 
 # Configuración de Logging
 log_filename = "scraper.log"
@@ -16,20 +21,17 @@ error_filename = "errors.log"
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
-# Handler para ARCHIVO (Todo el detalle)
-file_handler = logging.FileHandler(log_filename, encoding='utf-8')
+file_handler = logging.FileHandler(log_filename, encoding="utf-8")
 file_handler.setLevel(logging.DEBUG)
-file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 
-# Handler para TERMINAL (Solo lo esencial)
 console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(logging.Formatter('%(message)s'))
+console_handler.setFormatter(logging.Formatter("%(message)s"))
 
-# Handler específico para ERRORES y ADVERTENCIAS en archivo separado
-error_handler = logging.FileHandler(error_filename, encoding='utf-8')
+error_handler = logging.FileHandler(error_filename, encoding="utf-8")
 error_handler.setLevel(logging.WARNING)
-error_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d) %(message)s'))
+error_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] (%(filename)s:%(lineno)d) %(message)s"))
 
 logger.addHandler(file_handler)
 logger.addHandler(console_handler)
@@ -37,558 +39,334 @@ logger.addHandler(error_handler)
 
 dotenv.load_dotenv()
 
-def is_special_league(league_name):
+OSM_API_BASE = "https://web-api.onlinesoccermanager.com/api/v1"
+WORLD_CUP_NAME = "World 2026"
+DEFAULT_WORKERS = 6
+
+# Configuración para empezar desde una liga específica (None para empezar desde el principio)
+START_FROM: Optional[str] = None
+
+# Mapeo verificado contra los datos renderizados por OSM en osm_data.json
+POSITION_MAP: Dict[int, str] = {
+    1: "Forwards",
+    2: "Midfielders",
+    3: "Defenders",
+    4: "Goalkeepers",
+}
+
+SPECIFIC_POSITION_MAP: Dict[int, str] = {
+    1: "CAM",
+    2: "CM",
+    3: "CB",
+    4: "ST",
+    5: "CDM",
+    6: "GK",
+    7: "LM",
+    8: "LW",
+    9: "LB",
+    10: "RM",
+    11: "RW",
+    12: "RB",
+}
+
+
+def is_special_league(league_name: str) -> bool:
     name_lower = league_name.lower()
     special_keywords = [
         "history", "champions", "tournament", "battle", "royale",
         "fantasy", "cup", "team of the season", "quarter-finals",
         "semi-finals", "final", "community", "stars", "boss", "winner",
-        "nation's finest"
     ]
     if any(keyword in name_lower for keyword in special_keywords):
         return True
-        
-    # Buscar patrones de temporadas (ej: 16/17, 25/26) o años de 4 dígitos (ej: 2026, 1996)
-    if re.search(r'\d{2}/\d{2}|\b(?:19|20)\d{2}\b', league_name):
+    if re.search(r"\d{2}/\d{2}|\b(?:19|20)\d{2}\b", league_name):
         return True
-        
     return False
 
 
-# Configuración para empezar desde una liga específica (poner None para empezar desde el principio)
-START_FROM = None
+def format_value_str(value_amount: int) -> str:
+    if value_amount >= 1_000_000:
+        return f"{value_amount / 1_000_000:.1f}M"
+    if value_amount >= 1_000:
+        return f"{round(value_amount / 1_000)}K"
+    return str(value_amount)
 
-def parse_value_string(value_str):
-    if not isinstance(value_str, str): return 0, "N/A"
-    clean_str = value_str.upper().strip().replace(',', '')
-    clean_str = re.sub(r'[^\d.MK]', '', clean_str)
-    
-    value = 0
-    if 'M' in clean_str:
-        try: value = float(clean_str.replace('M', '')) * 1_000_000
-        except: pass
-    elif 'K' in clean_str:
-        try: value = float(clean_str.replace('K', '')) * 1_000
-        except: pass
-    else:
-        try: value = float(clean_str)
-        except: pass
-    return value, value_str
 
 def normalize_club_name(name: str) -> str:
-    """Normaliza variantes de nombres de club para evitar duplicados en DB.
-    Agregar aliases aquí si el scraper captura un nombre inconsistente vs la BD."""
-    _ALIASES: dict[str, str] = {
+    """Normaliza variantes de nombres de club para evitar duplicados en DB."""
+    aliases: Dict[str, str] = {
         # Ejemplo: "NombreIncorrecto": "NombreCorrecto",
     }
-    return _ALIASES.get(name, name)
+    clean = name.strip()
+    return aliases.get(clean, clean)
 
-def parse_player_data(page, expected_club):
-    """Returns (players, had_row_errors). had_row_errors=True means at least one
-    player row failed to parse — callers should skip DB cleanup to avoid
-    incorrectly deleting players that were missed due to transient errors."""
-    players = []
-    had_row_errors = False
-    logger.debug(f"    🔍 Iniciando extracción de jugadores para: {expected_club}")
-    try:
-        header_selector = 'h2[data-bind="text: name"]'
+
+def build_http_client() -> httpx.Client:
+    return httpx.Client(
+        base_url=OSM_API_BASE,
+        timeout=httpx.Timeout(20.0, connect=10.0),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=10),
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json",
+        },
+        follow_redirects=True,
+    )
+
+
+def api_get_json(client: httpx.Client, path: str, max_retries: int = 4) -> Any:
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
         try:
-            safe_club = expected_club.replace('"', '\\"')
-            page.wait_for_selector(f'{header_selector}:has-text("{safe_club}")', timeout=12000)
-            actual_name = page.locator(header_selector).inner_text().strip()
-            logger.debug(f"    ✅ Confirmado: Estamos en la página de {actual_name}")
-        except Exception:
-            logger.warning(f"    ⚠️ No se pudo confirmar el header '{expected_club}' con el selector H2. Intentando continuar...")
-            page.wait_for_selector("table.table-sticky", timeout=10000)
+            resp = client.get(path)
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code in (429, 500, 502, 503, 504, 522, 524):
+                wait = 1.5 * attempt
+                logger.warning(f"  ⚠️ HTTP {resp.status_code} en {path} (intento {attempt}/{max_retries}), esperando {wait:.1f}s...")
+                time.sleep(wait)
+                continue
+            resp.raise_for_status()
+        except Exception as e:
+            last_err = e
+            if attempt < max_retries:
+                wait = 1.5 * attempt
+                logger.warning(f"  ⚠️ Error en {path} (intento {attempt}/{max_retries}): {e} — reintentando en {wait:.1f}s...")
+                time.sleep(wait)
+            else:
+                raise
+    if last_err:
+        raise last_err
+    raise RuntimeError(f"No se pudo obtener {path} tras {max_retries} intentos")
 
-        table = page.locator("table.table-sticky")
-        theads = table.locator("thead")
-        tbodies = table.locator("tbody")
 
-        for i in range(theads.count()):
-            category = theads.nth(i).locator("th").first.inner_text().strip()
-            rows = tbodies.nth(i).locator("tr")
-            for r in range(rows.count()):
-                row = rows.nth(r)
-                try:
-                    # Leer todos los datos de la fila en un único call JS atómico.
-                    # Evita el problema de stale locators: si Playwright re-consulta el DOM
-                    # entre llamadas separadas y la tabla re-renderizó, los datos se mezclan
-                    # entre filas distintas (ej: nombre de Grealish con stats de Haaland).
-                    d = row.evaluate("""
-                        el => {
-                            const nameEl = el.querySelector('td.td-player-name span.semi-bold');
-                            if (!nameEl) return null;
-                            const tds = Array.from(el.querySelectorAll('td'));
-                            const flagEl = tds[3] ? tds[3].querySelector('span.flag-icon') : null;
-                            const valEl  = el.querySelector('td.td-price span.club-funds-amount');
-                            return {
-                                name:       nameEl.innerText.trim(),
-                                pos_detail: (tds[1] || {}).innerText?.trim() || '',
-                                age:        (tds[2] || {}).innerText?.trim() || '',
-                                nationality: flagEl ? (flagEl.getAttribute('title') || 'N/A') : 'N/A',
-                                att:        (tds[5] || {}).innerText?.trim() || '',
-                                defe:       (tds[6] || {}).innerText?.trim() || '',
-                                ovr:        (tds[7] || {}).innerText?.trim() || '',
-                                val_str:    valEl ? valEl.innerText.trim() : 'N/A',
-                            };
-                        }
-                    """)
+def transform_player(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    name = (raw.get("name") or raw.get("fullName") or "").strip()
+    age = raw.get("age")
+    if not name or not isinstance(age, int):
+        return None
 
-                    if not d or not d.get("name"):
-                        continue
+    pos_id = raw.get("position")
+    spec_id = raw.get("specificPosition")
+    category = POSITION_MAP.get(pos_id, "Unknown")
+    pos_detail = SPECIFIC_POSITION_MAP.get(spec_id, "")
 
-                    name       = d["name"]
-                    pos_detail = d["pos_detail"]
-                    age        = int(d["age"]) if d["age"].isdigit() else None
-                    if age is None:
-                        continue  # fila de cabecera o vacía
-                    nationality = d["nationality"]
-                    att      = int(d["att"])  if d["att"].isdigit()  else 0
-                    defe     = int(d["defe"]) if d["defe"].isdigit() else 0
-                    ovr_stat = int(d["ovr"])  if d["ovr"].isdigit()  else 0
-                    val_str  = d["val_str"]
-                    val_amount, _ = parse_value_string(val_str)
+    att = int(raw.get("statAtt") or 0)
+    defe = int(raw.get("statDef") or 0)
+    ovr_stat = int(raw.get("statOvr") or 0)
+    final_overall = att if pos_id == 1 else (ovr_stat if pos_id == 2 else defe)
 
-                    final_overall = att if "Forward" in category else ovr_stat if "Midfielder" in category else defe
+    val_amount = int(raw.get("value") or 0)
+    val_str = format_value_str(val_amount)
 
-                    player_obj = {
-                        "name": name, "position": category, "detailed_position": pos_detail,
-                        "age": age, "nationality": nationality, "attack": att, "defense": defe,
-                        "overall": final_overall, "value_amount": val_amount, "value_str": val_str
-                    }
-                    players.append(player_obj)
-                    logger.debug(f"      - {name} ({pos_detail}) | OVR: {final_overall}")
-                except Exception as e:
-                    had_row_errors = True
-                    logger.warning(f"      ❌ Fila omitida en {category}: {e}")
+    nat_obj = raw.get("nationality")
+    nationality = (nat_obj.get("name") if isinstance(nat_obj, dict) else None) or "N/A"
+    nationality = nationality.strip()
 
-            logger.debug(f"    📊 {category}: {rows.count()} filas -> {len([p for p in players if p['position'] == category])} válidos.")
+    return {
+        "name": name,
+        "position": category,
+        "detailed_position": pos_detail,
+        "age": age,
+        "nationality": nationality,
+        "attack": att,
+        "defense": defe,
+        "overall": final_overall,
+        "value_amount": val_amount,
+        "value_str": val_str,
+    }
 
-        return players, had_row_errors
+
+def fetch_team_club_data(
+    client: httpx.Client, league_id: int, team: Dict[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    team_id = team["id"]
+    club_name = normalize_club_name(team.get("name") or "")
+    if not club_name:
+        return None, True
+
+    try:
+        raw_players = api_get_json(client, f"/leagueTypes/{league_id}/teams/{team_id}/players")
+        if not isinstance(raw_players, list) or not raw_players:
+            logger.warning(f"    ⚠️ Sin jugadores en API para {club_name} (team_id={team_id})")
+            return None, True
+
+        players: List[Dict[str, Any]] = []
+        had_row_errors = False
+        for rp in raw_players:
+            p_obj = transform_player(rp)
+            if p_obj is None:
+                had_row_errors = True
+                continue
+            players.append(p_obj)
+
+        if not players:
+            return None, True
+
+        squad_value = sum(p["value_amount"] for p in players)
+        fixed_income = int(team.get("budget") or 0)
+        objective = team.get("goal")
+
+        club_data = {
+            "name": club_name,
+            "objective": objective,
+            "squad_value": squad_value,
+            "fixed_income": fixed_income,
+            "players": players,
+            "had_scrape_errors": had_row_errors,
+        }
+        return club_data, False
     except Exception as e:
-        logger.error(f"    💥 Error crítico extrayendo jugadores: {e}")
-        return [], True
+        logger.error(f"    ❌ Error descargando {club_name} (league={league_id}, team={team_id}): {e}")
+        return None, True
 
-def scrape_osm(email):
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
-        page = context.new_page()
 
-        if not login_to_osm(page, email):
-            logger.error("❌ Login fallido.")
+def scrape_league(
+    client: httpx.Client,
+    league: Dict[str, Any],
+    workers: int = DEFAULT_WORKERS,
+    is_world_cup: bool = False,
+    dry_run: bool = False,
+) -> Optional[Dict[str, Any]]:
+    league_id = league["id"]
+    league_name = (league.get("name") or "").strip()
+    country = "World" if is_world_cup else league_name.split(" 1st")[0].split(" 2nd")[0].split(" Division")[0].strip()
+
+    t0 = time.perf_counter()
+    league_started_at = datetime.now(timezone.utc).isoformat()
+    league_had_errors = False
+
+    try:
+        teams = api_get_json(client, f"/leagueTypes/{league_id}/teams")
+    except Exception as e:
+        logger.error(f"💥 Error obteniendo clubes de {league_name} (id={league_id}): {e}")
+        return None
+
+    if not isinstance(teams, list) or not teams:
+        logger.warning(f"  ⚠️ Liga {league_name} sin clubes en API.")
+        return None
+
+    clubs_in_league: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(fetch_team_club_data, client, league_id, t): t for t in teams}
+        for fut in as_completed(futures):
+            club_data, had_err = fut.result()
+            if had_err or club_data is None:
+                league_had_errors = True
+            else:
+                clubs_in_league.append(club_data)
+
+    fetch_dt = time.perf_counter() - t0
+    total_players = sum(len(c["players"]) for c in clubs_in_league)
+    logger.info(
+        f"🏆 {league_name} ({country}) | {len(clubs_in_league)}/{len(teams)} clubes, "
+        f"{total_players} jugadores descargados en {fetch_dt:.2f}s"
+    )
+
+    if not dry_run and clubs_in_league:
+        t_sync = time.perf_counter()
+        sync_to_supabase(
+            [{"league_name": league_name, "country": country, "clubs": clubs_in_league}],
+            is_world_cup=is_world_cup,
+        )
+        if not league_had_errors and not is_world_cup:
+            cleanup_missing_clubs(league_name, league_started_at)
+        logger.debug(f"  ⏱️ Supabase sync {league_name}: {time.perf_counter() - t_sync:.2f}s")
+
+    return {"league_name": league_name, "clubs": clubs_in_league}
+
+
+def scrape_osm(
+    workers: int = DEFAULT_WORKERS,
+    only_league: Optional[str] = None,
+    only_world_cup: bool = False,
+    dry_run: bool = False,
+    start_from: Optional[str] = START_FROM,
+):
+    t_total = time.perf_counter()
+    logger.info("🚀 Iniciando scrape vía API JSON de OSM (sin Playwright)...")
+
+    with build_http_client() as client:
+        api_leagues = api_get_json(client, "/leagueTypes")
+        if not isinstance(api_leagues, list):
+            logger.error("❌ Respuesta inválida de /leagueTypes")
             return
 
-        logger.info("✅ Login exitoso. Iniciando scrape...")
-        if not safe_navigate(page, "https://en.onlinesoccermanager.com/LeagueTypes", "table#leaguetypes-table"):
-            logger.error("❌ No se pudo cargar la lista de ligas.")
+        logger.info(f"📋 {len(api_leagues)} ligas encontradas en OSM API.")
+
+        if only_world_cup:
+            wc = next((l for l in api_leagues if (l.get("name") or "").strip() == WORLD_CUP_NAME), None)
+            if not wc:
+                logger.error(f"❌ No se encontró '{WORLD_CUP_NAME}' en /leagueTypes.")
+                return
+            scrape_league(client, wc, workers=workers, is_world_cup=True, dry_run=dry_run)
+            logger.info(f"✨ Mundial completado en {time.perf_counter() - t_total:.2f}s.")
             return
-        
-        leagues_data_final = []
-        league_rows = page.locator("table#leaguetypes-table tbody tr.clickable")
-        num_leagues = league_rows.count()
-        found_start = False if START_FROM else True
-        
-        for i in range(num_leagues):
-            try:
-                row = page.locator("table#leaguetypes-table tbody tr.clickable").nth(i)
-                league_name = row.locator("td span.semi-bold").inner_text().strip()
-                
-                if is_special_league(league_name):
-                    logger.info(f"⏭️ Saltando Liga Especial: {league_name}")
+
+        if only_league:
+            target = next(
+                (l for l in api_leagues if (l.get("name") or "").strip().lower() == only_league.strip().lower()),
+                None,
+            )
+            if not target:
+                logger.error(f"❌ No se encontró la liga '{only_league}' en /leagueTypes.")
+                return
+            is_wc = (target.get("name") or "").strip() == WORLD_CUP_NAME
+            scrape_league(client, target, workers=workers, is_world_cup=is_wc, dry_run=dry_run)
+            logger.info(f"✨ Liga '{only_league}' completada en {time.perf_counter() - t_total:.2f}s.")
+            return
+
+        # Ligas regulares ordenadas alfabéticamente (igual que en la tabla de OSM)
+        regular_leagues = [
+            l for l in sorted(api_leagues, key=lambda x: (x.get("name") or "").strip().lower())
+            if l.get("isScoutable", False) and not is_special_league((l.get("name") or "").strip())
+        ]
+        logger.info(f"⚽ {len(regular_leagues)} ligas regulares seleccionadas (workers={workers}, dry_run={dry_run}).")
+
+        leagues_data_final: List[Dict[str, Any]] = []
+        found_start = False if start_from else True
+
+        for idx, league in enumerate(regular_leagues, start=1):
+            lname = (league.get("name") or "").strip()
+            if not found_start:
+                if start_from and start_from.lower() in lname.lower():
+                    found_start = True
+                    logger.info(f"📍 Punto de inicio encontrado: {lname}")
+                else:
                     continue
 
-                if not found_start:
-                    if START_FROM.lower() in league_name.lower():
-                        found_start = True
-                        logger.info(f"📍 Punto de inicio encontrado: {league_name}")
-                    else:
-                        logger.debug(f"⏭️ Saltando (buscando {START_FROM}): {league_name}")
-                        continue
+            logger.debug(f"[{idx}/{len(regular_leagues)}] Procesando {lname}...")
+            res = scrape_league(client, league, workers=workers, is_world_cup=False, dry_run=dry_run)
+            if res:
+                leagues_data_final.append(res)
 
-                country = league_name.split(' 1st')[0].split(' 2nd')[0].split(' Division')[0].strip()
-                logger.info(f"\n🏆 Liga: {league_name} | País: {country}")
-                row.click()
-                
-                page.wait_for_selector("table#leaguetypes-table thead th", timeout=30000)
-                league_url = page.url # Guardar URL para recuperación
-                logger.debug(f"    🔗 URL de la Liga: {league_url}")
-                
-                headers = page.locator("table#leaguetypes-table thead th")
-                header_map = {"club": 0, "obj": 1, "val": 2, "inc": 3}
-                for h in range(headers.count()):
-                    txt = headers.nth(h).inner_text().lower().strip()
-                    if "club" in txt: header_map["club"] = h
-                    elif "obj" in txt or "goal" in txt: header_map["obj"] = h
-                    elif "val" in txt: header_map["val"] = h
-                    elif "inc" in txt or "funds" in txt: header_map["inc"] = h
+        if not dry_run:
+            with open("osm_data.json", "w", encoding="utf-8") as f:
+                json.dump(leagues_data_final, f, indent=2, ensure_ascii=False)
 
-                # Marca de tiempo ANTES de tocar ningún club de esta liga — es el
-                # corte que usa cleanup_missing_clubs() para decidir qué clubes
-                # no se tocaron en esta corrida (y por lo tanto ya no existen).
-                league_started_at = datetime.now(timezone.utc).isoformat()
-                # Se pone en True ante cualquier señal de que la lista de clubes
-                # o su procesamiento no fue completo/confiable — desactiva la
-                # limpieza de clubes faltantes para esta liga si ocurre.
-                league_had_errors = False
+        # Scrape World 2026 al final (mismo comportamiento que antes)
+        wc = next((l for l in api_leagues if (l.get("name") or "").strip() == WORLD_CUP_NAME), None)
+        if wc:
+            logger.info(f"\n🌍 Iniciando scrape de {WORLD_CUP_NAME}...")
+            scrape_league(client, wc, workers=workers, is_world_cup=True, dry_run=dry_run)
 
-                # Paso 1: Obtener la lista de nombres de todos los clubes primero.
-                # Usamos evaluate_all() para leer TODAS las filas en una sola
-                # llamada JS atómica sobre el DOM tal como está en ese instante —
-                # no un .nth(i).evaluate() por fila en un loop de Python, que deja
-                # una ventana entre cada llamada para que la tabla (Knockout.js)
-                # se re-renderice a mitad de camino y una fila se lea dos veces
-                # (a costa de que otra nunca se lea). Eso fue justamente la causa
-                # real de los "club duplicado" con listas que no tenían ningún
-                # duplicado real — no un problema de los datos de OSM.
-                # Matchea SOLO 'text: name' y no 'text: nameShort', etc. que
-                # comparten el prefijo.
-                _NAMES_BIND_JS = """
-                    (rows, colIndex) => rows.map(row => {
-                        const cell = row.querySelectorAll('td')[colIndex];
-                        if (!cell) return null;
-                        const spans = Array.from(cell.querySelectorAll('span[data-bind]'));
-                        const span = spans.find(s => {
-                            const b = s.getAttribute('data-bind') || '';
-                            // Buscar 'text: name' seguido de coma, espacio o fin de string
-                            // para evitar matchear 'text: nameShort', 'text: nameInitials', etc.
-                            return /(?:^|[,]\\s*)text:\\s*name(?:\\s*[,]|$)/.test(b);
-                        });
-                        return span ? span.innerText.trim() : null;
-                    })
-                """
-                rows_loc = page.locator("table#leaguetypes-table tbody tr.clickable")
-                raw_names = rows_loc.evaluate_all(_NAMES_BIND_JS, header_map["club"])
-                club_names = [name for name in raw_names if name]
-                
-                # La tabla puede devolver el mismo club dos veces (fila duplicada
-                # del lado de OSM, o el DOM no había terminado de re-renderizar
-                # cuando se leyó). Si eso pasa, un "cupo" de la lista se gasta
-                # reprocesando un club ya visto en vez del club real que
-                # correspondía a esa fila — dejando ese otro club sin tocar en
-                # esta corrida. No hay forma de saber CUÁL quedó afuera, así que
-                # esta corrida deja de ser confiable para borrar "lo que falta".
-                seen_names = set()
-                deduped_names = []
-                for name in club_names:
-                    if name in seen_names:
-                        logger.warning(f"    ⚠️ Club duplicado en la lista de la liga: {name} — la lista puede estar incompleta.")
-                        league_had_errors = True
-                        continue
-                    seen_names.add(name)
-                    deduped_names.append(name)
-                club_names = deduped_names
-
-                num_clubs = len(club_names)
-                logger.debug(f"    📋 Lista de clubes detectada ({num_clubs}): {', '.join(club_names[:5])}...")
-
-                clubs_in_league = []
-
-                for j, club_target in enumerate(club_names):
-                    max_retries = 3
-                    club_name = club_target 
-                    for attempt in range(max_retries):
-                        try:
-                            # Buscar la fila que contiene exactamente este nombre de club
-                            # Usamos comillas dobles y escape para nombres con apóstrofes
-                            safe_target = club_target.replace('"', '\\"')
-                            current_club_row = page.locator(f"table#leaguetypes-table tbody tr.clickable:has(span[data-bind*='text: name']:text-is(\"{safe_target}\"))").first
-                            
-                            if not current_club_row.is_visible(timeout=5000):
-                                logger.warning(f"    ⚠️ No se visualiza la fila de {club_target}. Recargando liga...")
-                                if not safe_navigate(page, league_url, "table#leaguetypes-table"):
-                                    raise Exception("No se pudo recargar la liga.")
-                                handle_popups(page)
-                                current_club_row = page.locator(f"table#leaguetypes-table tbody tr.clickable:has(span[data-bind*='text: name']:text-is(\"{safe_target}\"))").first
-
-                            current_club_row.scroll_into_view_if_needed()
-                            tds = current_club_row.locator("td")
-                            
-                            # Re-extraer datos de la fila (objetivo, valores)
-                            objective = tds.nth(header_map["obj"]).inner_text().strip()
-                            
-                            squad_val_str = ""
-                            for _ in range(5):
-                                squad_val_str = tds.nth(header_map["val"]).inner_text().strip()
-                                if squad_val_str: break
-                                time.sleep(0.5)
-                            
-                            fixed_income_str = ""
-                            if tds.count() > header_map["inc"]:
-                                for _ in range(3):
-                                    fixed_income_str = tds.nth(header_map["inc"]).inner_text().strip()
-                                    if fixed_income_str: break
-                                    time.sleep(0.3)
-
-                            logger.info(f"  ➡️ Procesando Club {j+1}/{num_clubs}: {club_name} | Intento {attempt+1}")
-                            current_club_row.click()
-                            
-                            # Verificación de carga
-                            header_selector = 'h2[data-bind="text: name"]'
-                            safe_club_name = club_name.replace('"', '\\"')
-                            try:
-                                page.wait_for_selector(f'{header_selector}:has-text("{safe_club_name}")', timeout=12000)
-                            except:
-                                handle_popups(page)
-                                # Evitar click_force si ya estamos en la página del equipo
-                                if "LeagueTypes/Team" not in page.url:
-                                    current_club_row.click(force=True, timeout=5000)
-                                page.wait_for_selector(f'{header_selector}:has-text("{safe_club_name}")', timeout=15000)
-
-                            players, had_row_errors = parse_player_data(page, club_name)
-                            if not players:
-                                raise Exception("No se pudieron extraer jugadores.")
-
-                            # Leer el h2 de la página del equipo y usarlo como nombre
-                            # canónico en DB SOLO si club_name es una versión abreviada:
-                            # club_name in h2_name  →  "Paris" in "Paris Saint-Germain"  ✓
-                            # club_name == h2_name  →  "Manchester City" == "Manchester City" ✓
-                            # h2_name abreviado     →  "Manchester City" in "Man City"   ✗ (no aplica)
-                            try:
-                                h2_text = page.locator('h2[data-bind="text: name"]').inner_text(timeout=5000).strip()
-                                if h2_text and club_name in h2_text:
-                                    club_name = h2_text
-                            except Exception:
-                                pass  # Mantener club_name original si falla la lectura
-
-                            club_data = {
-                                "name": club_name, "objective": objective, "squad_value": squad_val_str,
-                                "fixed_income": fixed_income_str, "players": players,
-                                "had_scrape_errors": had_row_errors
-                            }
-                            clubs_in_league.append(club_data)
-                            
-                            # Sync Supabase
-                            sync_to_supabase([{
-                                "league_name": league_name, "country": country, "clubs": [club_data]
-                            }])
-                            
-                            # Volver atrás
-                            page.go_back(wait_until="domcontentloaded", timeout=20000)
-                            page.wait_for_selector("table#leaguetypes-table", timeout=15000)
-                            break # Exito!
-                        except Exception as e:
-                            error_str = str(e)
-                            # Browser crash → surface immediately, no recovery possible
-                            if is_browser_crash(error_str):
-                                raise BrowserCrashError(error_str)
-
-                            logger.error(f"    ❌ Error en club {j} (Intento {attempt+1}): {e}")
-                            if attempt == max_retries - 1:
-                                logger.error(f"    ‼️ Fallo definitivo en {club_name}")
-                                # This club never made it into clubs_in_league, so
-                                # it'll look "missing" to cleanup_missing_clubs —
-                                # but it's missing because the scrape failed on
-                                # it, not because it's actually gone.
-                                league_had_errors = True
-
-                            handle_popups(page)
-                            logger.info(f"    🔄 Intentando recuperar navegando a: {league_url}")
-                            if not safe_navigate(page, league_url, "table#leaguetypes-table"):
-                                logger.error(f"    💥 Fallo crítico recuperando liga {league_url}")
-                                raise Exception(f"No se pudo recuperar la navegación a la liga.")
-                            time.sleep(2)
-
-                leagues_data_final.append({"league_name": league_name, "clubs": clubs_in_league})
-
-                # Borra los clubes de esta liga que no se tocaron desde que
-                # empezamos a procesarla — es decir, ya no están en su lista de
-                # clubes actual. Solo si nada dio señales de que la corrida fue
-                # incompleta (club duplicado en la lista, o algún club falló
-                # definitivamente).
-                if not league_had_errors:
-                    cleanup_missing_clubs(league_name, league_started_at)
-
-                # Ir a la lista de ligas
-                if not safe_navigate(page, "https://en.onlinesoccermanager.com/LeagueTypes", "table#leaguetypes-table"):
-                    logger.warning("    ⚠️ No se pudo volver a la lista de ligas normalmente.")
-
-            except BrowserCrashError as crash_err:
-                logger.error(f"💀 Browser crash en liga {i}. Reiniciando browser...")
-                try:
-                    browser.close()
-                except Exception:
-                    pass
-                try:
-                    browser = p.chromium.launch(headless=True)
-                    context = browser.new_context()
-                    page = context.new_page()
-                    logger.info("🔄 Nuevo browser iniciado. Re-autenticando...")
-                    if not login_to_osm(page, email):
-                        logger.error("❌ Re-login fallido tras crash. Abortando scrape.")
-                        break
-                    if not safe_navigate(page, "https://en.onlinesoccermanager.com/LeagueTypes", "table#leaguetypes-table"):
-                        logger.error("❌ No se pudo recargar lista de ligas. Abortando.")
-                        break
-                    logger.info(f"✅ Browser reiniciado. Retomando desde liga {i+1}...")
-                except Exception as restart_err:
-                    logger.error(f"💥 Fallo fatal al reiniciar browser: {restart_err}. Abortando.")
-                    break
-            except Exception as e:
-                logger.error(f"💥 Error grave en liga {i}: {e}")
-                logger.info("    ⏳ Esperando 15s para estabilizar conexión...")
-                time.sleep(15)
-                safe_navigate(page, "https://en.onlinesoccermanager.com/LeagueTypes", "table#leaguetypes-table", max_retries=5)
-
-        # Final save
-        with open("osm_data.json", "w", encoding="utf-8") as f:
-            json.dump(leagues_data_final, f, indent=4, ensure_ascii=False)
-
-        scrape_world_cup(page)
-        logger.info("✨ Scrape completado.")
-        browser.close()
-
-def scrape_world_cup(page):
-    """Scrape específico para World 2026, aislado del ojeador normal."""
-    WORLD_CUP_NAME = "World 2026"
-    logger.info(f"\n🌍 Iniciando scrape del {WORLD_CUP_NAME}...")
-
-    if not safe_navigate(page, "https://en.onlinesoccermanager.com/LeagueTypes", "table#leaguetypes-table"):
-        logger.error("❌ No se pudo cargar la lista de ligas para el Mundial.")
-        return
-
-    league_rows = page.locator("table#leaguetypes-table tbody tr.clickable")
-    num_leagues = league_rows.count()
-    world_cup_row = None
-
-    for i in range(num_leagues):
-        row = page.locator("table#leaguetypes-table tbody tr.clickable").nth(i)
-        name = row.locator("td span.semi-bold").inner_text().strip()
-        if name == WORLD_CUP_NAME:
-            world_cup_row = row
-            logger.info(f"✅ Encontrado: {WORLD_CUP_NAME}")
-            break
-
-    if not world_cup_row:
-        logger.error(f"❌ No se encontró '{WORLD_CUP_NAME}' en la lista de ligas.")
-        return
-
-    world_cup_row.click()
-    page.wait_for_selector("table#leaguetypes-table thead th", timeout=30000)
-    league_url = page.url
-
-    # Detect column positions dynamically (same as regular scraper)
-    header_map = {"club": 0, "obj": 1, "val": 2, "inc": 3}
-    headers = page.locator("table#leaguetypes-table thead th")
-    for h in range(headers.count()):
-        txt = headers.nth(h).inner_text().lower().strip()
-        if "club" in txt or "team" in txt or "name" in txt:
-            header_map["club"] = h
-        elif "obj" in txt or "goal" in txt:
-            header_map["obj"] = h
-        elif "val" in txt:
-            header_map["val"] = h
-        elif "inc" in txt or "funds" in txt or "budget" in txt:
-            header_map["inc"] = h
-    logger.debug(f"  📋 Header map Mundial: {header_map}")
-
-    club_names = []
-    rows_loc = page.locator("table#leaguetypes-table tbody tr.clickable")
-    for c_idx in range(rows_loc.count()):
-        name = rows_loc.nth(c_idx).locator("td").nth(header_map["club"]).locator("span[data-bind*='text: name']").inner_text().strip()
-        if name:
-            club_names.append(name)
-
-    logger.info(f"🌍 {len(club_names)} selecciones encontradas en {WORLD_CUP_NAME}")
-    clubs_data = []
-
-    for j, club_target in enumerate(club_names):
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                safe_target = club_target.replace('"', '\\"')
-                club_row = page.locator(f"table#leaguetypes-table tbody tr.clickable:has(span[data-bind*='text: name']:text-is(\"{safe_target}\"))").first
-                if not club_row.is_visible(timeout=5000):
-                    safe_navigate(page, league_url, "table#leaguetypes-table")
-                    club_row = page.locator(f"table#leaguetypes-table tbody tr.clickable:has(span[data-bind*='text: name']:text-is(\"{safe_target}\"))").first
-
-                club_row.scroll_into_view_if_needed()
-                tds = club_row.locator("td")
-
-                # Objective (may not exist for national teams)
-                objective = ""
-                if tds.count() > header_map["obj"]:
-                    try:
-                        objective = tds.nth(header_map["obj"]).inner_text(timeout=2000).strip()
-                    except Exception:
-                        pass
-
-                # Squad value — retry loop, value loads dynamically
-                squad_val_str = ""
-                for _ in range(6):
-                    try:
-                        squad_val_str = tds.nth(header_map["val"]).inner_text(timeout=2000).strip()
-                    except Exception:
-                        pass
-                    if squad_val_str and squad_val_str not in ("0", "-", ""):
-                        break
-                    time.sleep(0.5)
-
-                # Fixed income / budget
-                fixed_income_str = "0"
-                if tds.count() > header_map["inc"]:
-                    for _ in range(3):
-                        try:
-                            fixed_income_str = tds.nth(header_map["inc"]).inner_text(timeout=2000).strip()
-                        except Exception:
-                            pass
-                        if fixed_income_str:
-                            break
-                        time.sleep(0.3)
-
-                logger.info(f"  🌍 Selección {j+1}/{len(club_names)}: {club_target} | Valor: {squad_val_str} | Obj: {objective}")
-                club_row.click()
-
-                players, had_row_errors = parse_player_data(page, club_target)
-                if not players:
-                    raise Exception("Sin jugadores.")
-
-                # Usar club_target como nombre canónico — el h2 puede ser abreviado.
-                club_data = {
-                    "name": club_target, "objective": objective,
-                    "squad_value": squad_val_str, "fixed_income": fixed_income_str,
-                    "players": players, "had_scrape_errors": had_row_errors
-                }
-                clubs_data.append(club_data)
-
-                sync_to_supabase([{
-                    "league_name": WORLD_CUP_NAME,
-                    "country": "World",
-                    "clubs": [club_data]
-                }], is_world_cup=True)
-
-                page.go_back(wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_selector("table#leaguetypes-table", timeout=15000)
-                break
-            except BrowserCrashError:
-                raise
-            except Exception as e:
-                logger.error(f"  ❌ Error en selección {club_target} (intento {attempt+1}): {e}")
-                handle_popups(page)
-                safe_navigate(page, league_url, "table#leaguetypes-table")
-                time.sleep(2)
-
-    logger.info(f"✅ Mundial scrapeado: {len(clubs_data)} selecciones.")
+    elapsed = time.perf_counter() - t_total
+    logger.info(f"✨ Scrape completo finalizado en {elapsed / 60:.2f} min ({elapsed:.1f}s).")
 
 
 if __name__ == "__main__":
-    import sys
-    EMAIL = os.getenv("OSM_EMAIL")
-    if not EMAIL:
-        logger.error("❌ Falta OSM_EMAIL en el entorno.")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="OSM Scout Scraper (API JSON)")
+    parser.add_argument("--world-cup", action="store_true", help="Scrapear solo World 2026")
+    parser.add_argument("--league", type=str, default=None, help="Scrapear solo una liga específica por nombre")
+    parser.add_argument("--start-from", type=str, default=START_FROM, help="Empezar desde una liga específica")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Hilos paralelos por liga (default: 6)")
+    parser.add_argument("--dry-run", action="store_true", help="Descargar y transformar sin escribir en Supabase")
+    args = parser.parse_args()
 
-    if "--world-cup" in sys.argv:
-        # Solo scraper del Mundial — útil para re-sincronizar sin correr ligas normales
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
-            page = context.new_page()
-            if login_to_osm(page, EMAIL):
-                scrape_world_cup(page)
-            else:
-                logger.error("❌ Login fallido.")
-            browser.close()
-    else:
-        scrape_osm(EMAIL)
+    scrape_osm(
+        workers=args.workers,
+        only_league=args.league,
+        only_world_cup=args.world_cup,
+        dry_run=args.dry_run,
+        start_from=args.start_from,
+    )
