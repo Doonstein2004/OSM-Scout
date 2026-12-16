@@ -1,36 +1,50 @@
-# OSM Scout Pro - Mobile Application
+# OSM Scout Pro
 
-Esta es la aplicación móvil de **OSM-Scout**, optimizada para scouting inteligente y modo offline.
+Aplicación móvil y web de **OSM-Scout** para scouting inteligente en Online Soccer Manager, junto con su scraper automatizado y backend en Supabase.
 
-## Optimizaciones Recientes (v1.1.0)
+## Arquitectura del Proyecto
 
-### 📈 Rendimiento y Arquitectura
-- **Modularización Completa**: Se ha limpiado `MainApp.tsx` delegando la lógica de negocio a los componentes de pantalla (`ScoutScreen`, `SmartScreen`, etc.).
-- **Virtualización de Listas**: Implementación de `FlatList` con optimizaciones de renderizado (`memo`, `initialNumToRender`, `removeClippedSubviews`) en las vistas de búsqueda masiva.
-- **Capa de Caché TTL**: Nueva librería `lib/cache.ts` que utiliza `AsyncStorage` para persistir datos maestros (Ligas/Clubes) con un tiempo de vida (TTL) de 24 horas, reduciendo el tráfico a Supabase y mejorando el tiempo de inicio.
+- **[`/mobile`](./mobile)**: Aplicación React Native / Expo (Android, iOS y Web).
+  - `/screens`: Pantallas principales (`ScoutScreen`, `SmartScreen`, `ChemistryScreen`, `LeaguesScreen`, `ListsScreen`, `FantasyScreen`, `WorldCupScreen`).
+  - `/lib`: Cliente Supabase, resiliencia de arranque en frío (`dbWake.ts`, `http.ts`), motor de probabilidades (`scouter.ts`), caché TTL (`cache.ts`) y sincronización de listas (`savedFilters.ts`).
+  - `/context`: Estado global (`StoreContext`) y suscripciones/cuotas (`SubscriptionContext`).
+- **[`/scraper`](./scraper)**: Scraper en Python (`uv`) que consume la API JSON pública de OSM y sincroniza en lote con Supabase en ~5 minutos (ver [scraper/README.md](./scraper/README.md)).
+- **[`/supabase`](./supabase)**: Migraciones SQL y Edge Functions (cuotas, Stripe, entitlements).
+- **[`/database`](./database)**: Esquema SQL base (`leagues`, `clubs`, `players`).
+- **[`/docs`](./docs)**: Documentación técnica, incluyendo la [referencia de la API de OSM](./docs/osm_api.md).
 
-### 📡 Modo Offline
-- **Persistencia de Búsqueda**: Automáticamente cachea los resultados de la última búsqueda exitosa.
-- **Detección de Red**: Utiliza `@react-native-community/netinfo` para detectar cambios en la conectividad en tiempo real.
-- **UI Adaptativa**: Banner informativo cuando la app está sin conexión y desactivación inteligente de búsquedas manuales hacia el servidor, redirigiendo al usuario a los datos cacheados.
+## Destacados Recientes
 
+### ⚡ Scraper vía API JSON de OSM (6h → ~5 min)
+- Migración completa desde Playwright/Chromium a la API pública `web-api.onlinesoccermanager.com/api/v1` usando `httpx` y descarga paralela por liga (ver [docs/osm_api.md](./docs/osm_api.md)).
+- Sincronización a Supabase en lote por liga (~5 llamadas HTTP por liga en lugar de ~100), con tracking de diffs en `changes.log` y protecciones anti-borrado.
+
+### 🛡️ Resiliencia ante Cold Starts de Supabase (App)
+- `withDbRetry` ([mobile/lib/dbWake.ts](./mobile/lib/dbWake.ts)) y `fetchWithTimeout` ([mobile/lib/http.ts](./mobile/lib/http.ts)) con cancelación real vía `AbortSignal` para evitar acumulación de consultas colgadas.
+- En `Smart` ([mobile/lib/scouter.ts](./mobile/lib/scouter.ts)), consulta primero la página 0 antes de paginar en paralelo (evita saturar la BD con 6 escaneos simultáneos en búsquedas filtradas por nacionalidad o edad).
+- Aviso dinámico `DbWakingNotice` con fases de espera en `Scout`, `Smart` y `Plan (Chemistry)` para cualquier combinación de filtros.
+
+### 📡 Rendimiento y Modo Offline (App)
+- Virtualización con `FlatList` (`memo`, `initialNumToRender`, `removeClippedSubviews`).
+- Caché TTL de 24h en `AsyncStorage` para ligas y clubes, más caché de última búsqueda offline.
 
 ## Tecnologías Utilizadas
-- **Core**: React Native (Expo)
-- **UI Components**: [HeroUI Native (Beta)](https://v3.heroui.com)
-- **Backend**: Supabase
-- **Animaciones**: React Native Reanimated
-- **Caché**: AsyncStorage
-- **Internacionalización**: i18next
-
-## Estructura del Proyecto
-- `/mobile`: Código fuente de la aplicación React Native.
-  - `/screens`: Pantallas principales modularizadas.
-  - `/lib`: Utilidades, hooks de red, configuración de Supabase y gestión de caché.
-  - `/context`: Manejo de estado global mediante `StoreContext`.
-- `/scraper`: Scripts de recolección de datos (Node.js).
+- **App:** React Native (Expo), HeroUI Native, React Native Reanimated, i18next, `pnpm`.
+- **Backend:** Supabase (Postgres, Auth, Edge Functions).
+- **Scraper:** Python + `uv` + `httpx` + `supabase-py`.
 
 ## Instalación y Desarrollo
-1. `cd mobile`
-2. `pnpm install`
-3. `npx expo start`
+
+### App móvil / web (`pnpm`)
+```powershell
+cd mobile
+pnpm install
+pnpm exec expo start
+```
+
+### Scraper (`uv`)
+```powershell
+uv sync --directory scraper
+uv run --directory scraper python main.py --dry-run   # prueba sin escribir en Supabase
+uv run --directory scraper python main.py             # sincronización completa
+```
