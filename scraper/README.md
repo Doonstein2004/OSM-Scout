@@ -51,3 +51,13 @@ uv run --directory scraper python main.py
    - `scraper.log`: log detallado de la corrida.
    - `errors.log`: advertencias y errores.
    - `changes.log`: historial de diffs (`[+]` nuevos, `[*]` cambios de OVR/VAL/POS/EDAD, `[-]` bajas).
+
+## Automatización con GitHub Actions
+
+El workflow [.github/workflows/weekly-scraper.yml](../.github/workflows/weekly-scraper.yml) ejecuta el scraper automáticamente todos los **lunes a las 06:00 UTC (03:00 GMT-3)** y también permite disparos manuales (`workflow_dispatch`, con opción de `dry_run`, `league` o `world_cup`).
+
+Para habilitarlo en GitHub, configura en **Settings → Secrets and variables → Actions**:
+- `SUPABASE_URL`
+- `SUPABASE_KEY`
+
+Al finalizar cada corrida, los logs (`changes.log`, `errors.log`, `scraper.log`) se suben como artifact durante 14 días.

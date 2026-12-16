@@ -1,0 +1,74 @@
+name: Weekly OSM Scraper
+
+on:
+  schedule:
+    # Todos los lunes a las 06:00 UTC (03:00 AM GMT-3)
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Modo prueba (descarga sin escribir en Supabase)'
+        type: boolean
+        default: false
+      league:
+        description: 'Opcional: scrapear solo una liga específica (ej. England)'
+        type: string
+        default: ''
+      world_cup:
+        description: 'Scrapear solo World 2026'
+        type: boolean
+        default: false
+
+concurrency:
+  group: osm-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: 'scraper/uv.lock'
+
+      - name: Install scraper dependencies
+        run: uv sync --directory scraper --frozen
+
+      - name: Run OSM API scraper
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_LEAGUE: ${{ inputs.league }}
+          INPUT_WORLD_CUP: ${{ inputs.world_cup }}
+        run: |
+          args=()
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ "$INPUT_WORLD_CUP" = "true" ]; then
+            args+=(--world-cup)
+          fi
+          if [ -n "$INPUT_LEAGUE" ]; then
+            args+=(--league "$INPUT_LEAGUE")
+          fi
+          uv run --directory scraper python main.py "${args[@]}"
+
+      - name: Upload run logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scraper-logs-${{ github.run_id }}
+          path: |
+            scraper/changes.log
+            scraper/errors.log
+            scraper/scraper.log
+          if-no-files-found: ignore
+          retention-days: 14
